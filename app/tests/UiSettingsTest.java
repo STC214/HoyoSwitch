@@ -34,6 +34,12 @@ public final class UiSettingsTest {
         check(MainActivity.readSortMode(prefs) == 0, "unknown integer sort mode fallback");
         saved.put("sort_mode", 1);
         check(MainActivity.readSortMode(prefs) == 1, "valid sort mode should remain fixed");
+        saved.put("sort_mode_" + GameProfile.GENSHIN.pkg, 0);
+        saved.put("sort_mode_" + GameProfile.STARRAIL.pkg, 1);
+        check(MainActivity.readSortMode(prefs, GameProfile.GENSHIN.pkg) == 0,
+                "per-game sort mode must not bleed into another page");
+        check(MainActivity.readSortMode(prefs, GameProfile.STARRAIL.pkg) == 1,
+                "fixed page mode should be retained");
 
         check(UiSettings.setShowLog(prefs, true, main::add, success()), "log write not scheduled");
         Runnable showLog = take(main);

@@ -529,10 +529,11 @@ final class SnapshotStore {
     }
 
     /** Presentation only: read local manifests without root, decryption, cleanup or recovery. */
-    List<Snapshot> readCardPreview(GameProfile game) {
+    List<Snapshot> readCardPreview(GameProfile game) throws IOException {
         List<Snapshot> cards = new ArrayList<>();
         File[] children = dirFor(game).listFiles();
         if (children == null) {
+            if (dirFor(game).exists()) throw new IOException("无法读取快照目录");
             return cards;
         }
         for (File child : children) {
@@ -542,8 +543,8 @@ final class SnapshotStore {
             }
             try {
                 cards.add(readManifest(game, child));
-            } catch (IOException | JSONException ignored) {
-                // A concurrently changing manifest is left for the authoritative refresh.
+            } catch (JSONException error) {
+                throw new IOException("快照清单损坏，保留页面缓存", error);
             }
         }
         return cards;
@@ -551,9 +552,26 @@ final class SnapshotStore {
 
     /** Worker only: identity, readability and manifest must come from the same snapshot version. */
     RefreshData readRefreshData(GameProfile game, boolean cleanUp) {
+        return readRefreshData(game, cleanUp, true);
+    }
+
+    /** Startup/preloaded pages are observers, not an implicit request to write game data. */
+    RefreshData readPageData(GameProfile game) {
+        return readRefreshData(game, false, false);
+    }
+
+    void retryPendingRecovery(GameProfile game, Progress progress) throws IOException {
+        synchronized (LOCK) {
+            recoverPendingSwitch(game, progress);
+        }
+    }
+
+    private RefreshData readRefreshData(GameProfile game, boolean cleanUp, boolean allowRecovery) {
         synchronized (LOCK) {
             String recoveryError = "";
-            try {
+            if (!allowRecovery && PendingSwitch.exists(dirFor(game))) {
+                recoveryError = "上次切换尚未恢复，请停止游戏后手动重试";
+            } else try {
                 recoverPendingSwitch(game, message -> Log.i("hoyoswitch", message));
             } catch (IOException error) {
                 recoveryError = "上次切换未恢复：" + error.getMessage();

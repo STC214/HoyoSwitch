@@ -44,6 +44,7 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -64,6 +65,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 /** One screen, one section per game: status, capture and account cards for the selected game. */
@@ -107,10 +112,7 @@ public final class MainActivity extends Activity {
     private boolean refreshInFlight;
     private boolean pageResumed;
     private SnapshotStore.RefreshData displayedData;
-    // Presentation only: cached cards never authorize actions before the fresh read completes.
-    private final Map<GameProfile, SnapshotStore.RefreshData> tabPreviews = new HashMap<>();
     private final Map<GameProfile, String> versionLabels = new HashMap<>();
-    private int previewGeneration;
     private boolean renderingPreview;
     private List<Object> renderedCardSignature;
     private long tabDisplayStarted;
@@ -118,6 +120,69 @@ public final class MainActivity extends Activity {
     private String displayedStatusPrefix;
     private String displayedTechnicalStatus;
     private boolean cardActionsAvailable;
+    private FrameLayout pageHost;
+    private GamePage activePage;
+    private final Map<GameProfile, GamePage> pages = new LinkedHashMap<>();
+    private final Set<GameProfile> pendingPages = new LinkedHashSet<>();
+    private final ExecutorService pageIo = Executors.newSingleThreadExecutor();
+    private final Runnable savePagesTask = this::savePages;
+    private int pageLoadEpoch;
+    private final Map<GameProfile, List<SnapshotStore.Snapshot>> pendingPreviews = new LinkedHashMap<>();
+    private boolean previewBuildQueued;
+
+    private final class GamePage {
+        final GameProfile profile;
+        final LinearLayout content = new LinearLayout(MainActivity.this);
+        final LinearLayout cards = new LinearLayout(MainActivity.this);
+        final ScrollView scroll = new LockableScrollView(MainActivity.this);
+        final List<String> order = new ArrayList<>();
+        final Map<String, View> cardViews = new LinkedHashMap<>();
+        final Map<String, CardBinding> bindings = new LinkedHashMap<>();
+        final TextView notice = new TextView(MainActivity.this);
+        final Map<String, List<Object>> cardSignatures = new HashMap<>();
+        List<SnapshotStore.Snapshot> preview = new ArrayList<>();
+        SnapshotStore.RefreshData data;
+        List<Object> signature;
+        View currentCard;
+        String prefix;
+        String technical;
+        int ordering;
+        boolean available;
+        boolean verified;
+        boolean manifestRead;
+        boolean positionRestored;
+        boolean failed;
+        volatile int generation;
+        String anchor = "";
+        int offset;
+        int savedY;
+        int createdViews;
+        int bindUpdates;
+
+        GamePage(GameProfile profile) {
+            this.profile = profile;
+            ordering = readSortMode(getSharedPreferences(PREFS_NAME, MODE_PRIVATE), profile.pkg);
+            String raw = UiSettings.readString(getSharedPreferences(PREFS_NAME, MODE_PRIVATE),
+                    PREF_ORDER + profile.pkg, "");
+            for (String id : raw.split(",")) {
+                if (!id.isEmpty()) order.add(id);
+            }
+            content.setOrientation(LinearLayout.VERTICAL);
+            cards.setOrientation(LinearLayout.VERTICAL);
+            notice.setText("正在准备卡片页面…");
+            notice.setTextSize(13);
+            notice.setTextColor(getColor(R.color.text_muted));
+            notice.setPadding(0, dp(16), 0, dp(16));
+            cards.addView(notice, matchWrap());
+            cards.setOnDragListener((view, event) -> activePage == this && handleCardDrag(event));
+            content.addView(section("账号快照"), matchWrap());
+            content.addView(cards, matchWrap());
+            scroll.addView(content);
+            scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+                if (activePage == this && !cardOpActive) schedulePageSave();
+            });
+        }
+    }
     private final Consumer<Boolean> settingsObserver = floatingChanged -> {
         if (floatingChanged) {
             syncSavedFloating();
@@ -126,11 +191,9 @@ public final class MainActivity extends Activity {
         }
     };
     private final Consumer<GameProfile> snapshotObserver = selected -> {
-        tabPreviews.remove(selected);
         store.invalidateDisplayChecks();
-        if (selected == game) {
-            refresh();
-        }
+        ++refreshGeneration;
+        requestPage(selected);
     };
     private ScrollView pageScroll;
     private ScrollView columnScroll;
@@ -155,7 +218,6 @@ public final class MainActivity extends Activity {
             game = GameProfile.byPackage(state.getString("ui.game", game.pkg));
         }
         sortMode = readSortMode(prefs);
-        loadFixedOrder();
         store = new SnapshotStore(this);
         setContentView(buildLayout());
         updateSystemBarAppearance();
@@ -168,6 +230,7 @@ public final class MainActivity extends Activity {
         }
         renderTabs();
         showLoading();
+        loadAllPages();
         // Destructive self tests are only honoured by debug builds; a release APK ignores them.
         boolean debuggable = state == null
                 && (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
@@ -317,6 +380,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        ++pageLoadEpoch;
+        main.removeCallbacks(refreshDispatch);
+        main.removeCallbacks(savePagesTask);
+        pageIo.shutdown();
         if (current == this) {
             current = null;
         }
@@ -339,9 +406,12 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         pageResumed = false;
-        ++previewGeneration;
         cancelCardDrag();
         ++refreshGeneration;
+        for (GamePage page : pages.values()) ++page.generation;
+        main.removeCallbacks(refreshDispatch);
+        main.removeCallbacks(savePagesTask);
+        savePages();
         FloatingService.removeSnapshotObserver(snapshotObserver);
         UiSettings.removeObserver(settingsObserver);
         super.onPause();
@@ -358,7 +428,7 @@ public final class MainActivity extends Activity {
         store.invalidateDisplayChecks();
         FloatingService.addSnapshotObserver(snapshotObserver);
         UiSettings.addObserver(settingsObserver);
-        refresh();
+        refreshAllPages();
     }
 
     @Override
@@ -397,18 +467,12 @@ public final class MainActivity extends Activity {
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
         addAccounts(right, accountsHeading, 180);
-        logHome = right;
-
-        ScrollView rightScroll = new LockableScrollView(this);
-        columnScroll = rightScroll;
-        rightScroll.addView(right);
         // Focus restore can scroll a column down on first layout; start both at the top.
         leftScroll.post(() -> leftScroll.scrollTo(0, 0));
-        rightScroll.post(() -> rightScroll.scrollTo(0, 0));
 
         root.setOrientation(LinearLayout.HORIZONTAL);
         root.addView(leftScroll, leftParams);
-        root.addView(rightScroll, new LinearLayout.LayoutParams(0,
+        root.addView(right, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.MATCH_PARENT, 1.05f));
         return root;
     }
@@ -496,7 +560,14 @@ public final class MainActivity extends Activity {
         statusPanel.addView(statusPill, matchWrap());
         recoveryRetry = pill("已停止游戏，重试恢复", false);
         recoveryRetry.setVisibility(View.GONE);
-        recoveryRetry.setOnClickListener(view -> refreshAllStatus());
+        recoveryRetry.setOnClickListener(view -> {
+            if (displayedData != null && !displayedData.recoveryError.isEmpty()) {
+                final GameProfile selected = game;
+                runOp("重试未完成的恢复", () -> store.retryPendingRecovery(selected, this::appendLog));
+            } else {
+                refreshAllStatus();
+            }
+        });
         statusPanel.addView(recoveryRetry, withTopMargin(matchWrap(), dp(4)));
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
@@ -537,9 +608,14 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView accountsHeading = section("账号快照");
-        cardList = new LinearLayout(this);
-        cardList.setOrientation(LinearLayout.VERTICAL);
-        cardList.setOnDragListener((view, event) -> handleCardDrag(event));
+        pageHost = new FrameLayout(this);
+        for (GameProfile profile : GameProfile.ALL) {
+            GamePage page = new GamePage(profile);
+            pages.put(profile, page);
+            pageHost.addView(page.scroll, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            page.scroll.setVisibility(profile == game ? View.VISIBLE : View.INVISIBLE);
+        }
 
         logSection = section("操作日志");
         logView = new TextView(this);
@@ -551,6 +627,7 @@ public final class MainActivity extends Activity {
         logScroll.setBackground(surface(R.color.log_bg, R.color.log_bg, 22));
         logScroll.setPadding(dp(16), dp(14), dp(16), dp(14));
         setLogVisible(UiSettings.showLog(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)));
+        bindPage(pages.get(game));
 
         boolean wide = getResources().getConfiguration().orientation
                 == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
@@ -558,18 +635,8 @@ public final class MainActivity extends Activity {
             return buildTwoColumns(root, headerRow, tabs, statusPanel, primaryRow, accountsHeading);
         }
         root.addView(headerRow, withBottomMargin(matchWrap(), dp(12)));
-        ScrollView scroll = new LockableScrollView(this);
-        pageScroll = scroll;
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(0, 0, 0, dp(8));
-        logHome = content;
-        addQuickControls(content, tabs, statusPanel, primaryRow);
-        addAccounts(content, accountsHeading, 120);
-
-        scroll.addView(content);
-        root.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        addQuickControls(root, tabs, statusPanel, primaryRow);
+        addAccounts(root, accountsHeading, 120);
         return root;
     }
 
@@ -580,11 +647,8 @@ public final class MainActivity extends Activity {
     }
 
     private void addAccounts(LinearLayout parent, View heading, int logHeight) {
-        parent.addView(heading, matchWrap());
-        parent.addView(cardList, matchWrap());
-        parent.addView(logSection, matchWrap());
-        parent.addView(logScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(logHeight)));
+        parent.addView(pageHost, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     }
 
     private TextView section(String text) {
@@ -818,68 +882,260 @@ public final class MainActivity extends Activity {
         if (busy || profile == game) {
             return;
         }
-        game = profile;
+        cancelCardDrag();
+        saveActivePage();
+        GamePage previous = activePage;
+        bindPage(pages.get(profile));
+        previous.scroll.setVisibility(View.INVISIBLE);
+        activePage.scroll.setVisibility(View.VISIBLE);
         saveGame();
-        loadFixedOrder();
-        displayedData = null;
         followCurrentCard = false;
         renderTabs();
-        showLoading();
+        updatePageHeader();
+        restorePageScroll(activePage);
+        tabDisplayStarted = SystemClock.uptimeMillis();
+        ++tabDisplayRequest;
+        recordTabFrame("page", activePage.preview.size());
         appendLog("切换到分栏：" + profile.label);
-        refresh();
+        schedulePageSave();
+    }
+
+    private void saveActivePage() {
+        if (activePage == null) return;
+        activePage.data = displayedData;
+        activePage.prefix = displayedStatusPrefix;
+        activePage.technical = displayedTechnicalStatus;
+        activePage.available = cardActionsAvailable;
+        activePage.signature = renderedCardSignature;
+        activePage.currentCard = currentCardView;
+        activePage.ordering = sortMode;
+        activePage.order.clear();
+        activePage.order.addAll(fixedOrder);
+        if (!activePage.positionRestored) return;
+        activePage.savedY = activePage.scroll.getScrollY();
+        activePage.anchor = "";
+        for (int i = 0; i < cardList.getChildCount(); i++) {
+            View card = cardList.getChildAt(i);
+            int top = cardList.getTop() + card.getTop();
+            if (card.getTag() instanceof String && top + card.getHeight() > activePage.savedY) {
+                activePage.anchor = (String) card.getTag();
+                activePage.offset = top - activePage.savedY;
+                break;
+            }
+        }
+    }
+
+    private void bindPage(GamePage page) {
+        if (activePage == page) return;
+        saveActivePage();
+        activePage = page;
+        game = page.profile;
+        cardList = page.cards;
+        logHome = page.content;
+        boolean wide = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        columnScroll = wide ? page.scroll : null;
+        pageScroll = wide ? null : page.scroll;
+        fixedOrder.clear();
+        fixedOrder.addAll(page.order);
+        sortMode = page.ordering;
+        displayedData = page.data;
+        displayedStatusPrefix = page.prefix;
+        displayedTechnicalStatus = page.technical;
+        cardActionsAvailable = page.available;
+        renderedCardSignature = page.signature;
+        currentCardView = page.currentCard;
+        if (logSection != null) {
+            detach(logSection);
+            detach(logScroll);
+            logHome.addView(logSection, matchWrap());
+            logHome.addView(logScroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(wide ? 180 : 120)));
+        }
+    }
+
+    private static void detach(View view) {
+        if (view.getParent() instanceof ViewGroup) ((ViewGroup) view.getParent()).removeView(view);
+    }
+
+    private void updatePageHeader() {
+        statusView.setTextColor(getColor(activePage.failed || !cardActionsAvailable
+                && displayedData != null ? R.color.danger : R.color.accent));
+        statusView.setText(displayedData == null ? "正在检查" + game.label + "…"
+                : "当前账号：" + describe(displayedData.current,
+                match(displayedData.current, displayedData.snapshots, displayedData.midById))
+                + " · " + (displayedStatusPrefix == null ? "等待刷新" : displayedStatusPrefix));
+        recoveryRetry.setVisibility(activePage.failed
+                || displayedData != null && !displayedData.recoveryError.isEmpty()
+                ? View.VISIBLE : View.GONE);
+        recoveryRetry.setText(activePage.failed ? "点此重试刷新" : "已停止游戏，重试恢复");
+        if (activePage.failed) statusView.setText("刷新失败，已保留原卡片，请重试");
+        if (displayedData != null && !displayedData.recoveryError.isEmpty()) {
+            statusView.setText("上次切换尚未恢复，请停止游戏后重试");
+        }
+        captureButton.setEnabled(game.supported && cardActionsAvailable && !busy);
+        launchButton.setEnabled(!game.activity.isEmpty() && cardActionsAvailable && !busy);
+        captureButton.setAlpha(captureButton.isEnabled() ? 1f : 0.45f);
+        launchButton.setAlpha(launchButton.isEnabled() ? 1f : 0.45f);
+    }
+
+    private void restorePageScroll(GamePage page) {
+        page.scroll.post(() -> {
+            if (isDestroyed()) return;
+            View anchor = page.cardViews.get(page.anchor);
+            page.scroll.scrollTo(0, anchor == null ? page.savedY
+                    : anchorScrollY(page.cards.getTop(), anchor.getTop(), page.offset));
+            page.positionRestored = true;
+        });
+    }
+
+    static int anchorScrollY(int listTop, int cardTop, int offset) {
+        return Math.max(0, listTop + cardTop - offset);
+    }
+
+    private void schedulePageSave() {
+        if (isDestroyed() || pageIo.isShutdown()) return;
+        main.removeCallbacks(savePagesTask);
+        main.postDelayed(savePagesTask, 350);
+    }
+
+    private void savePages() {
+        if (pageIo.isShutdown()) return;
+        saveActivePage();
+        PageStateCache.State state = new PageStateCache.State();
+        state.selected = game.pkg;
+        boolean confirmed = pages.size() == GameProfile.ALL.size();
+        for (GamePage page : pages.values()) {
+            PageStateCache.Page saved = new PageStateCache.Page();
+            saved.anchor = page.anchor;
+            saved.offset = page.offset;
+            saved.scrollY = page.savedY;
+            confirmed &= page.manifestRead;
+            Map<String, SnapshotStore.Snapshot> byId = new LinkedHashMap<>();
+            for (SnapshotStore.Snapshot card : page.preview) byId.put(card.id, card);
+            List<String> ids = new ArrayList<>(page.order);
+            for (String id : byId.keySet()) if (!ids.contains(id)) ids.add(id);
+            for (String id : ids) {
+                SnapshotStore.Snapshot card = byId.get(id);
+                if (card == null) continue;
+                PageStateCache.Card item = new PageStateCache.Card();
+                item.id = card.id;
+                item.name = card.name;
+                item.createdAt = card.createdAt;
+                item.lastUsedAt = card.lastUsedAt;
+                saved.cards.add(item);
+            }
+            state.pages.put(page.profile.pkg, saved);
+        }
+        final boolean emptyKnown = confirmed;
+        final long revision = PageStateCache.nextRevision();
+        pageIo.execute(() -> {
+            try {
+                PageStateCache.saveLatest(new java.io.File(getFilesDir(), "page-display.bin").toPath(),
+                        state, emptyKnown, revision);
+            } catch (IOException error) {
+                Log.w("hoyoswitch", "页面缓存保存失败", error);
+            }
+        });
+    }
+
+    private void loadAllPages() {
+        final int epoch = ++pageLoadEpoch;
+        final GameProfile preferred = game;
+        pageIo.execute(() -> {
+            try {
+                PageStateCache.State cache = PageStateCache.read(
+                        new java.io.File(getFilesDir(), "page-display.bin").toPath());
+                main.post(() -> {
+                    if (isDestroyed() || epoch != pageLoadEpoch) return;
+                    for (GamePage page : pages.values()) {
+                        PageStateCache.Page saved = cache.pages.get(page.profile.pkg);
+                        if (saved == null || page.manifestRead || page.data != null) continue;
+                        page.anchor = saved.anchor;
+                        page.offset = saved.offset;
+                        page.savedY = saved.scrollY;
+                        page.positionRestored = false;
+                        List<SnapshotStore.Snapshot> cards = new ArrayList<>();
+                        for (PageStateCache.Card item : saved.cards) {
+                            SnapshotStore.Snapshot card = new SnapshotStore.Snapshot();
+                            card.id = item.id;
+                            card.name = item.name;
+                            card.createdAt = item.createdAt;
+                            card.lastUsedAt = item.lastUsedAt;
+                            card.game = page.profile;
+                            cards.add(card);
+                        }
+                        showPagePreview(page, cards);
+                    }
+                });
+            } catch (IOException error) {
+                Log.w("hoyoswitch", "忽略不可用的页面缓存", error);
+            }
+            List<GameProfile> priority = new ArrayList<>();
+            priority.add(preferred);
+            for (GameProfile profile : GameProfile.ALL) if (!priority.contains(profile)) priority.add(profile);
+            for (GameProfile profile : priority) {
+                try {
+                    List<SnapshotStore.Snapshot> cards = store.readCardPreview(profile);
+                    main.post(() -> {
+                        if (isDestroyed() || epoch != pageLoadEpoch) return;
+                        GamePage page = pages.get(profile);
+                        page.manifestRead = true;
+                        if (page.data == null) showPagePreview(page, cards);
+                        schedulePageSave();
+                    });
+                } catch (IOException | RuntimeException error) {
+                    Log.w("hoyoswitch", "页面清单读取失败: " + profile.pkg, error);
+                }
+            }
+        });
+    }
+
+    private void showPagePreview(GamePage page, List<SnapshotStore.Snapshot> cards) {
+        page.preview = new ArrayList<>(cards);
+        pendingPreviews.put(page.profile, page.preview);
+        if (!previewBuildQueued) {
+            previewBuildQueued = true;
+            pageHost.postOnAnimation(this::buildNextPreview);
+        }
+    }
+
+    private void buildNextPreview() {
+        if (isDestroyed()) { pendingPreviews.clear(); previewBuildQueued = false; return; }
+        if (busy) {
+            pageHost.postOnAnimation(this::buildNextPreview);
+            return;
+        }
+        if (!pendingPreviews.isEmpty()) {
+            GameProfile key = pendingPreviews.containsKey(game) ? game : pendingPreviews.keySet().iterator().next();
+            List<SnapshotStore.Snapshot> cards = pendingPreviews.remove(key);
+            GamePage page = pages.get(key);
+            if (!page.verified) {
+                GamePage previous = activePage;
+                bindPage(page);
+                cardActionsAvailable = false;
+                renderCardPreview(key, cards);
+                saveActivePage();
+                restorePageScroll(page);
+                bindPage(previous);
+                updatePageHeader();
+            }
+        }
+        previewBuildQueued = !pendingPreviews.isEmpty();
+        if (previewBuildQueued) pageHost.postOnAnimation(this::buildNextPreview);
     }
 
     private void showLoading() {
         tabDisplayStarted = SystemClock.uptimeMillis();
         ++tabDisplayRequest;
-        final int request = ++previewGeneration;
-        displayedStatusPrefix = null;
-        displayedTechnicalStatus = null;
-        cardActionsAvailable = false;
-        recoveryRetry.setVisibility(View.GONE);
-        if (statusView != null) {
-            statusView.setTextColor(getColor(R.color.accent));
-            statusView.setText("正在加载" + game.label + "…");
+        updatePageHeader();
+        if (cardList.getChildCount() == 0) {
+            TextView loading = new TextView(this);
+            loading.setText("正在准备卡片页面…");
+            loading.setTextColor(getColor(R.color.text_muted));
+            cardList.addView(loading, matchWrap());
         }
-        if (captureButton != null) {
-            captureButton.setEnabled(false);
-            captureButton.setAlpha(0.45f);
-        }
-        if (launchButton != null) {
-            launchButton.setEnabled(false);
-            launchButton.setAlpha(0.45f);
-        }
-        if (cardList != null) {
-            cancelCardDrag();
-            cardList.removeAllViews();
-            renderedCardSignature = null;
-            SnapshotStore.RefreshData preview = tabPreviews.get(game);
-            if (preview != null) {
-                renderCardPreview(game, preview.snapshots);
-            } else {
-                TextView loading = new TextView(this);
-                loading.setText("正在读取卡片列表…");
-                loading.setTextColor(getColor(R.color.text_muted));
-                loading.setPadding(0, dp(20), 0, dp(20));
-                cardList.addView(loading, matchWrap());
-                final GameProfile selected = game;
-                new Thread(() -> {
-                    try {
-                        List<SnapshotStore.Snapshot> cards = store.readCardPreview(selected);
-                        main.post(() -> {
-                            if (request == previewGeneration && selected == game
-                                    && !isFinishing() && !isDestroyed() && !busy) {
-                                renderCardPreview(selected, cards);
-                            }
-                        });
-                    } catch (RuntimeException error) {
-                        Log.w("hoyoswitch", "card preview failed", error);
-                    }
-                }, "card-preview").start();
-            }
-        }
-        currentCardView = null;
     }
+
 
     private void renderCardPreview(GameProfile selected, List<SnapshotStore.Snapshot> snapshots) {
         List<SnapshotStore.Snapshot> cards = new ArrayList<>(snapshots);
@@ -887,7 +1143,6 @@ public final class MainActivity extends Activity {
         renderingPreview = true;
         try {
             renderCards(cards, null, selected, Collections.emptyMap());
-            setPreviewEnabled(cardList, false);
             recordTabFrame("preview", cards.size());
         } finally {
             renderingPreview = false;
@@ -895,47 +1150,35 @@ public final class MainActivity extends Activity {
     }
 
     private void recordTabFrame(String phase, int count) {
+        final GamePage timedPage = activePage;
+        if (timedPage.scroll.getVisibility() != View.VISIBLE) return;
         final int request = tabDisplayRequest;
         final long started = tabDisplayStarted;
         final String label = game.pkg;
         cardList.postOnAnimation(() -> {
             if (request == tabDisplayRequest && pageResumed && !isDestroyed()) {
                 Log.i("HoyoUiTiming", "tab=" + label + " phase=" + phase + " cards=" + count
-                        + " frame_callback_ms=" + (SystemClock.uptimeMillis() - started));
+                        + " frame_callback_ms=" + (SystemClock.uptimeMillis() - started)
+                        + " views=" + timedPage.createdViews + " binds=" + timedPage.bindUpdates
+                        + " pages=" + pages.size());
             }
         });
     }
 
-    private static void setPreviewEnabled(View view, boolean enabled) {
-        view.setEnabled(enabled);
-        if (view instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) view;
-            for (int index = 0; index < group.getChildCount(); index++) {
-                setPreviewEnabled(group.getChildAt(index), enabled);
-            }
-        }
-    }
 
     private void saveGame() {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                 .putString(PREF_GAME, game.pkg).apply();
     }
 
-    private void loadFixedOrder() {
-        fixedOrder.clear();
-        String raw = UiSettings.readString(getSharedPreferences(PREFS_NAME, MODE_PRIVATE),
-                PREF_ORDER + game.pkg, "");
-        if (raw != null && !raw.isEmpty()) {
-            for (String id : raw.split(",")) {
-                if (!id.isEmpty()) {
-                    fixedOrder.add(id);
-                }
-            }
-        }
-    }
 
     static int readSortMode(SharedPreferences prefs) {
         return UiSettings.readInt(prefs, PREF_SORT, SORT_LAST_USED) == SORT_FIXED
+                ? SORT_FIXED : SORT_LAST_USED;
+    }
+
+    static int readSortMode(SharedPreferences prefs, String pkg) {
+        return UiSettings.readInt(prefs, PREF_SORT + "_" + pkg, readSortMode(prefs)) == SORT_FIXED
                 ? SORT_FIXED : SORT_LAST_USED;
     }
 
@@ -949,7 +1192,7 @@ public final class MainActivity extends Activity {
         }
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                 .putString(PREF_ORDER + selected.pkg, builder.toString())
-                .putInt(PREF_SORT, sortMode).apply();
+                .putInt(PREF_SORT + "_" + selected.pkg, sortMode).apply();
     }
 
     private void toggleSort() {
@@ -960,7 +1203,7 @@ public final class MainActivity extends Activity {
         }
         sortMode = sortMode == SORT_LAST_USED ? SORT_FIXED : SORT_LAST_USED;
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                .putInt(PREF_SORT, sortMode).apply();
+                .putInt(PREF_SORT + "_" + game.pkg, sortMode).apply();
         renderDisplayedCards(game);
     }
 
@@ -1355,7 +1598,7 @@ public final class MainActivity extends Activity {
     private void refreshAllStatus() {
         store.invalidateDisplayChecks();
         versionLabels.clear();
-        refresh();
+        refreshAllPages();
     }
 
     private void refresh() {
@@ -1363,28 +1606,39 @@ public final class MainActivity extends Activity {
             main.post(this::refresh);
             return;
         }
-        if (!pageResumed || isFinishing() || isDestroyed()) {
-            return;
-        }
-        // Invalidate the old request immediately, even if a worker is still finishing.
         ++refreshGeneration;
-        // Coalesce quick tab changes before starting expensive status work.
+        requestPage(game);
+    }
+
+    private void requestPage(GameProfile profile) {
+        GamePage page = pages.get(profile);
+        ++page.generation;
+        pendingPages.add(profile);
         main.removeCallbacks(refreshDispatch);
         main.postDelayed(refreshDispatch, 60);
+    }
+
+    private void refreshAllPages() {
+        ++refreshGeneration;
+        requestPage(game);
+        for (GameProfile profile : GameProfile.ALL) if (profile != game) requestPage(profile);
     }
 
     private final Runnable refreshDispatch = this::startRefreshIfIdle;
 
     private void startRefreshIfIdle() {
-        if (refreshInFlight || busy || !pageResumed || isFinishing() || isDestroyed()) {
-            return;
-        }
+        if (refreshInFlight || busy || pendingPages.isEmpty() || !pageResumed
+                || isFinishing() || isDestroyed()) return;
+        GameProfile selected = pendingPages.contains(game) ? game : pendingPages.iterator().next();
+        pendingPages.remove(selected);
+        GamePage page = pages.get(selected);
+        int generation = page.generation;
+        String cachedVersion = versionLabels.get(selected);
         refreshInFlight = true;
-        final GameProfile selected = game;
-        final int generation = refreshGeneration;
-        final String cachedVersion = versionLabels.get(selected);
         new Thread(() -> {
             try {
+                // Failed/partial manifest reads never replace a saved page with an empty list.
+                store.readCardPreview(selected);
                 boolean rooted = RootShell.isRooted();
                 Boolean running;
                 String version;
@@ -1395,84 +1649,72 @@ public final class MainActivity extends Activity {
                     running = null;
                     version = "";
                 }
-                if (generation != refreshGeneration) {
-                    main.post(() -> finishRefresh(selected, generation, null, false, null, ""));
+                if (generation != page.generation) {
+                    main.post(() -> finishPageRefresh(page, generation, null, false, null, ""));
                     return;
                 }
-                SnapshotStore.RefreshData data = store.readRefreshData(selected, !busy);
-                final Boolean runningNow = running;
-                final String versionNow = version;
-                main.post(() -> finishRefresh(selected, generation, data, rooted,
-                        runningNow, versionNow));
+                SnapshotStore.RefreshData data = store.readPageData(selected);
+                final Boolean process = running;
+                final String installed = version;
+                main.post(() -> finishPageRefresh(page, generation, data, rooted, process, installed));
             } catch (Throwable error) {
-                // Catch Error too: a worker that dies without posting back would leave
-                // refreshInFlight true and silently disable every later refresh.
-                Log.w("hoyoswitch", "snapshot refresh failed", error);
-                main.post(() -> finishRefresh(selected, generation, null, false, null, ""));
+                Log.w("hoyoswitch", "page refresh failed: " + selected.pkg, error);
+                main.post(() -> finishPageRefresh(page, generation, null, false, null, ""));
             }
-        }, "snapshot-refresh").start();
+        }, "page-refresh").start();
     }
 
-    private void finishRefresh(GameProfile selected, int generation, SnapshotStore.RefreshData data,
-                               boolean rooted, Boolean running, String version) {
+    private void finishPageRefresh(GamePage page, int generation, SnapshotStore.RefreshData data,
+                                   boolean rooted, Boolean running, String version) {
         refreshInFlight = false;
-        if (!pageResumed || isFinishing() || isDestroyed()) {
+        if (!pageResumed || isFinishing() || isDestroyed()) return;
+        if (busy) {
+            pendingPages.add(page.profile);
             return;
         }
-        if (busy) {
-            return; // Operation completion starts a fresh read.
-        }
-        if (generation != refreshGeneration || selected != game) {
-            // Only run the latest pending request, not every intervening click.
+        if (generation != page.generation) {
             startRefreshIfIdle();
             return;
         }
+        GamePage previous = activePage;
+        bindPage(page);
         if (data == null) {
-            displayedStatusPrefix = null;
-            displayedTechnicalStatus = null;
+            page.failed = true;
+            page.manifestRead = false;
             cardActionsAvailable = false;
-            // A failed read must still offer an in-page way to retry.
+            displayedStatusPrefix = null;
+            displayedTechnicalStatus = "读取失败，保留原卡片";
+            page.available = false;
             recoveryRetry.setText("点此重试刷新");
             recoveryRetry.setVisibility(View.VISIBLE);
             statusView.setTextColor(getColor(R.color.danger));
-            statusView.setText("刷新失败，请重试");
-            captureButton.setEnabled(false);
-            captureButton.setAlpha(0.45f);
-            launchButton.setEnabled(false);
-            launchButton.setAlpha(0.45f);
-            renderDisplayedCards(selected);
-            return;
+            statusView.setText("刷新失败，已保留原卡片");
+            if (displayedData != null) renderDisplayedCards(page.profile);
+        } else {
+            page.failed = false;
+            page.verified = true;
+            page.manifestRead = true;
+            page.preview = new ArrayList<>(data.snapshots);
+            displayedData = data;
+            if (!version.isEmpty()) versionLabels.put(page.profile, version);
+            String process = running == null ? "进程状态未知" : running ? "游戏运行中" : "游戏已停止";
+            displayedStatusPrefix = rooted ? process : "未取得 Root · " + process;
+            displayedTechnicalStatus = (rooted ? "Root 正常" : "未取得 Root：" + RootShell.lastError())
+                    + "\n" + page.profile.label + " " + version + "\n" + process
+                    + (data.recoveryError.isEmpty() ? "" : "\n" + data.recoveryError);
+            cardActionsAvailable = rooted && running != null && data.recoveryError.isEmpty();
+            renderDisplayedCards(page.profile);
+            recordTabFrame("checked", data.snapshots.size());
         }
-        displayedData = data;
-        ++previewGeneration; // A slow manifest preview must not replace confirmed data.
-        if (!version.isEmpty()) {
-            versionLabels.put(selected, version);
-        }
-        tabPreviews.put(selected, data);
-        String rootText = rooted ? "Root 正常" : "未取得 Root：" + RootShell.lastError();
-        String gameText = version.isEmpty() ? "未检测到" + selected.label
-                : selected.label + " " + version;
-        String processText = running == null ? "进程状态未知" : (running ? "游戏运行中" : "游戏已停止");
-        displayedTechnicalStatus = rootText + "\n" + gameText + "\n" + processText;
-        boolean recoveryPending = !data.recoveryError.isEmpty();
-        cardActionsAvailable = rooted && running != null && !recoveryPending;
-        if (recoveryPending) {
-            displayedTechnicalStatus += "\n" + data.recoveryError;
-        }
-        displayedStatusPrefix = rooted ? processText : "未取得 Root · " + processText;
-        recoveryRetry.setText("已停止游戏，重试恢复");
-        recoveryRetry.setVisibility(recoveryPending ? View.VISIBLE : View.GONE);
-        statusView.setTextColor(getColor(recoveryPending || !rooted ? R.color.danger : R.color.accent));
-        renderDisplayedCards(selected);
-        captureButton.setEnabled(selected.supported && cardActionsAvailable);
-        recordTabFrame("checked", data.snapshots.size());
-        captureButton.setAlpha(captureButton.isEnabled() ? 1f : 0.45f);
-        launchButton.setEnabled(!selected.activity.isEmpty() && cardActionsAvailable);
-        launchButton.setAlpha(launchButton.isEnabled() ? 1f : 0.45f);
-        if (followCurrentCard) {
+        saveActivePage();
+        bindPage(previous);
+        updatePageHeader();
+        if (followCurrentCard && page == activePage) {
             followCurrentCard = false;
             scrollToCard();
         }
+        schedulePageSave();
+        startRefreshIfIdle();
     }
 
     private void renderDisplayedCards(GameProfile selected) {
@@ -1673,155 +1915,175 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void renderCards(List<SnapshotStore.Snapshot> snapshots, String currentId,
-                             GameProfile selected, Map<String, Boolean> readableById) {
-        List<Object> signature = cardDisplaySignature(snapshots, currentId, selected, readableById,
-                renderingPreview, cardActionsAvailable, busy, sortMode);
-        Collections.addAll(signature, cardOpActive, focusedCardId);
-        if (signature.equals(renderedCardSignature)) {
-            return; // Status-only refresh: keep the existing views, focus and scroll position.
-        }
-        renderedCardSignature = signature;
-        cancelCardDrag();
-        ScrollView scroll = columnScroll != null ? columnScroll : pageScroll;
-        int savedScrollY = scroll == null ? 0 : scroll.getScrollY();
-        currentCardView = null;
-        cardList.setEnabled(true);
-        cardList.removeAllViews();
-        if (!selected.supported) {
-            TextView unsupported = new TextView(this);
-            unsupported.setText(selected.label + " 尚未适配：状态文件清单还在调研，暂不能拍摄或切换。");
-            unsupported.setTextSize(13);
-            unsupported.setTextColor(getColor(R.color.text_muted));
-            unsupported.setPadding(0, dp(20), 0, 0);
-            cardList.addView(unsupported, matchWrap());
-            restoreScroll(scroll, savedScrollY);
-            return;
-        }
-        if (snapshots.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText(renderingPreview ? "正在确认卡片列表…"
-                    : "这个分栏还没有快照。登录 " + selected.label + " 后点「拍摄快照」，无需停止游戏。");
-            empty.setTextSize(13);
-            empty.setTextColor(getColor(R.color.text_muted));
-            empty.setPadding(0, dp(20), 0, 0);
-            cardList.addView(empty, matchWrap());
-            restoreScroll(scroll, savedScrollY);
-            return;
-        }
-        if (snapshots.size() >= 45) {
-            TextView warning = new TextView(this);
-            warning.setText("已保存 " + snapshots.size()
-                    + " 个账号，接近游戏 SDK 上限（50）：登录新账号时游戏可能删掉最久未使用的账号。");
-            warning.setTextSize(12);
-            warning.setTextColor(getColor(R.color.danger));
-            warning.setPadding(0, dp(4), 0, dp(10));
-            cardList.addView(warning, matchWrap());
-        }
-        SimpleDateFormat format = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA);
-        for (SnapshotStore.Snapshot cached : snapshots) {
-            SnapshotStore.Snapshot snapshot = SnapshotStore.copyForAction(cached);
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            boolean isCurrent = snapshot.id.equals(currentId);
-            card.setTag(snapshot.id);
-            if (isCurrent) {
-                currentCardView = card;
-            }
-            boolean readable = Boolean.TRUE.equals(readableById.get(snapshot.id));
-            boolean switchable = snapshot.game.switchVerified;
-            GradientDrawable cardFill = isCurrent
-                    ? surface(R.color.card_bg, R.color.accent, 26)
-                    : surface(R.color.card_bg, R.color.card_bg, 26);
-            card.setBackground(ripple(cardFill));
-            card.setClickable(true);
-            card.setOnClickListener(view -> showCardMenu(snapshot, readable));
-            int cardPad = dp(14);
-            card.setPadding(cardPad, dp(12), cardPad, dp(12));
+    private final class CardBinding {
+        final GamePage owner;
+        final LinearLayout root = new LinearLayout(MainActivity.this);
+        final TextView label = new TextView(MainActivity.this);
+        final TextView meta = new TextView(MainActivity.this);
+        final TextView badge = new TextView(MainActivity.this);
+        final Button handle = pill("↕", false);
+        final Button primary = pill("正在检查状态", true);
+        final Button credentials = pill("账号与密码", false);
+        final Button more = pill("⋯", false);
+        SnapshotStore.Snapshot snapshot;
+        boolean readable;
+        boolean isCurrent;
+        boolean painted;
 
-            LinearLayout heading = new LinearLayout(this);
-            heading.setOrientation(LinearLayout.HORIZONTAL);
+        CardBinding(GamePage owner) {
+            this.owner = owner;
+            ++owner.createdViews;
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setPadding(dp(14), dp(12), dp(14), dp(12));
+            root.setOnClickListener(view -> showCardMenu(snapshot, readable));
+            LinearLayout heading = new LinearLayout(MainActivity.this);
             heading.setGravity(Gravity.CENTER_VERTICAL);
-            TextView label = new TextView(this);
             label.setTypeface(null, Typeface.BOLD);
-            label.setText(snapshot.name);
             label.setTextSize(16);
             label.setTextColor(getColor(R.color.text_primary));
             label.setMaxLines(2);
             label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            if (Build.VERSION.SDK_INT >= 28) {
-                label.setAccessibilityHeading(true);
-            }
+            if (Build.VERSION.SDK_INT >= 28) label.setAccessibilityHeading(true);
             heading.addView(label, weightWrap());
-            if (isCurrent) {
-                TextView currentBadge = new TextView(this);
-                currentBadge.setText("当前登录");
-                currentBadge.setTextSize(11);
-                currentBadge.setTextColor(getColor(R.color.accent));
-                currentBadge.setPadding(dp(8), dp(4), dp(8), dp(4));
-                currentBadge.setBackground(surface(R.color.pill_bg, R.color.pill_bg, 16));
-                LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                badgeParams.leftMargin = dp(8);
-                heading.addView(currentBadge, badgeParams);
-            }
-            if (snapshots.size() > 1) {
-                Button handle = pill("↕", false);
-                handle.setContentDescription("拖动排序：" + snapshot.name);
-                handle.setOnClickListener(view -> toast("长按并拖动手柄可调整快照顺序"));
-                handle.setOnLongClickListener(view -> startCardDrag(view, card));
-                LinearLayout.LayoutParams handleParams = new LinearLayout.LayoutParams(dp(48),
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-                handleParams.setMarginStart(dp(8));
-                heading.addView(handle, handleParams);
-            }
-            card.addView(heading, matchWrap());
-
-            TextView meta = new TextView(this);
-            meta.setText("更新于 " + format.format(new Date(snapshot.createdAt))
-                    + (renderingPreview ? " · 正在检查状态" : readable ? "" : " · 快照无法读取")
-                    + (!renderingPreview && readable && !switchable && !isCurrent ? " · 切换待验证" : ""));
+            badge.setText("当前登录");
+            badge.setTextSize(11);
+            badge.setTextColor(getColor(R.color.accent));
+            badge.setPadding(dp(8), dp(4), dp(8), dp(4));
+            badge.setBackground(surface(R.color.pill_bg, R.color.pill_bg, 16));
+            heading.addView(badge, matchWrapBadge());
+            handle.setOnClickListener(view -> toast("长按并拖动手柄可调整快照顺序"));
+            handle.setOnLongClickListener(view -> startCardDrag(view, root));
+            heading.addView(handle, new LinearLayout.LayoutParams(dp(48),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            root.addView(heading, matchWrap());
             meta.setTextSize(12);
-            meta.setTextColor(getColor(renderingPreview || readable ? R.color.text_muted : R.color.danger));
-            card.addView(meta, withTopMargin(withBottomMargin(matchWrap(), dp(10)), dp(4)));
+            root.addView(meta, withTopMargin(withBottomMargin(matchWrap(), dp(10)), dp(4)));
+            primary.setOnClickListener(view -> {
+                if (activePage != owner || !owner.verified || busy) return;
+                SnapshotStore.Snapshot target = snapshot;
+                if (!readable) confirmUpdateUnreadable(target);
+                else if (isCurrent) runOp("更新快照 " + target.name, target,
+                        () -> AccountUpdater.updateTarget(store, target, MainActivity.this::appendLog));
+                else confirmSwitch(target);
+            });
+            credentials.setOnClickListener(view -> showAccountCredentials(snapshot));
+            more.setOnClickListener(view -> showCardMenu(snapshot, readable));
+            root.addView(new CardActions(MainActivity.this, primary, credentials, more, dp(8), dp(52)),
+                    matchWrap());
+        }
 
-            // A broken snapshot keeps its card; its main action becomes a manual update instead of
-            // an unusable switch. Details stay reachable from the "⋯" menu.
-            Button primary = pill(renderingPreview ? "正在检查状态"
-                    : !readable || isCurrent ? "更新快照" : SWITCH_ACCOUNT_LABEL, true);
-            if (!readable) {
-                primary.setOnClickListener(view -> confirmUpdateUnreadable(snapshot));
-            } else if (isCurrent) {
-                primary.setOnClickListener(view -> runOp("更新快照 " + snapshot.name, snapshot, () -> {
-                    AccountUpdater.updateTarget(store, snapshot, this::appendLog);
-                    toast("已更新快照");
-                }));
-            } else {
-                primary.setOnClickListener(view -> confirmSwitch(snapshot));
+        void bind(SnapshotStore.Snapshot model, boolean current, boolean canRead, boolean multiple) {
+            ++owner.bindUpdates;
+            snapshot = SnapshotStore.copyForAction(model);
+            readable = canRead;
+            root.setTag(snapshot.id);
+            if (!painted || current != isCurrent) {
+                root.setBackground(ripple(surface(R.color.card_bg,
+                        current ? R.color.accent : R.color.card_bg, 26)));
             }
-            // A broken card's update still needs a writable state (root, known process, no pending
-            // recovery); otherwise it would be clickable but bound to fail.
-            boolean enabled = cardActionsAvailable && (!readable || isCurrent || switchable);
+            painted = true;
+            isCurrent = current;
+            setTextIfChanged(label, snapshot.name);
+            badge.setVisibility(current && !renderingPreview ? View.VISIBLE : View.GONE);
+            handle.setVisibility(multiple ? View.VISIBLE : View.GONE);
+            handle.setContentDescription("拖动排序：" + snapshot.name);
+            String when = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
+                    .format(new Date(snapshot.createdAt));
+            setTextIfChanged(meta, "更新于 " + when + (renderingPreview ? " · 正在检查状态"
+                    : readable ? "" : " · 快照无法读取"));
+            meta.setTextColor(getColor(renderingPreview || readable ? R.color.text_muted : R.color.danger));
+            setTextIfChanged(primary, renderingPreview ? "正在检查状态"
+                    : !readable || current ? "更新快照" : SWITCH_ACCOUNT_LABEL);
+            boolean checked = owner.verified && !renderingPreview;
+            boolean enabled = checked && cardActionsAvailable && !busy
+                    && (!readable || current || snapshot.game.switchVerified);
             primary.setEnabled(enabled);
             primary.setAlpha(enabled ? 1f : 0.45f);
-            Button credentials = pill("账号与密码", false);
-            credentials.setOnClickListener(view -> showAccountCredentials(snapshot));
-            Button moreButton = pill("⋯", false);
-            moreButton.setContentDescription("更多操作：" + snapshot.name);
-            moreButton.setOnClickListener(view -> showCardMenu(snapshot, readable));
-            card.addView(new CardActions(this, primary, credentials, moreButton, dp(8), dp(52)),
-                    matchWrap());
-
-            cardList.addView(card, withBottomMargin(matchWrap(), dp(10)));
+            root.setEnabled(checked && !busy);
+            credentials.setEnabled(checked && !busy);
+            more.setEnabled(checked && !busy);
+            handle.setEnabled(checked && !busy);
+            more.setContentDescription("更多操作：" + snapshot.name);
         }
-        // A refresh that lands while an operation is focused must keep the log pinned under the
-        // target card (removeAllViews above would otherwise detach it).
+    }
+
+    private LinearLayout.LayoutParams matchWrapBadge() {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMarginStart(dp(8));
+        return params;
+    }
+
+    private static void setTextIfChanged(TextView view, CharSequence text) {
+        if (!android.text.TextUtils.equals(view.getText(), text)) view.setText(text);
+    }
+
+    private void renderCards(List<SnapshotStore.Snapshot> snapshots, String currentId,
+                             GameProfile selected, Map<String, Boolean> readableById) {
+        if (cardDrag != null) {
+            cardOrderRenderPending = true;
+            return;
+        }
+        GamePage page = pages.get(selected);
+        if (page != activePage) throw new IllegalStateException("Wrong page binding");
+        List<Object> signature = cardDisplaySignature(snapshots, currentId, selected, readableById,
+                renderingPreview, cardActionsAvailable, busy, sortMode);
+        Collections.addAll(signature, cardOpActive, focusedCardId);
+        if (signature.equals(renderedCardSignature)) return;
+        renderedCardSignature = signature;
+        saveActivePage();
+        page.preview = new ArrayList<>(snapshots);
+        currentCardView = null;
+        cardList.setEnabled(true);
+        String notice = !selected.supported ? selected.label + " 尚未适配"
+                : snapshots.isEmpty() ? renderingPreview ? "正在确认卡片列表…"
+                : "这个分栏还没有快照。" : snapshots.size() >= 45
+                ? "已保存 " + snapshots.size() + " 个账号，接近游戏 SDK 上限（50）。" : "";
+        setTextIfChanged(page.notice, notice);
+        page.notice.setVisibility(notice.isEmpty() ? View.GONE : View.VISIBLE);
+        Set<String> wanted = new HashSet<>();
+        for (SnapshotStore.Snapshot snapshot : snapshots) wanted.add(snapshot.id);
+        for (String id : new ArrayList<>(page.bindings.keySet())) {
+            if (!wanted.contains(id)) {
+                detach(page.bindings.remove(id).root);
+                page.cardViews.remove(id);
+                page.cardSignatures.remove(id);
+            }
+        }
+        int position = 1; // The persistent notice is the first child, even when GONE.
+        for (SnapshotStore.Snapshot snapshot : snapshots) {
+            CardBinding binding = page.bindings.get(snapshot.id);
+            if (binding == null) {
+                binding = new CardBinding(page);
+                page.bindings.put(snapshot.id, binding);
+                page.cardViews.put(snapshot.id, binding.root);
+            }
+            List<Object> rowSignature = cardDisplaySignature(Collections.singletonList(snapshot),
+                    snapshot.id.equals(currentId) ? snapshot.id : null, selected, readableById,
+                    renderingPreview, cardActionsAvailable, busy, sortMode);
+            rowSignature.add(snapshots.size() > 1);
+            if (!rowSignature.equals(page.cardSignatures.get(snapshot.id))) {
+                binding.bind(snapshot, snapshot.id.equals(currentId),
+                        Boolean.TRUE.equals(readableById.get(snapshot.id)), snapshots.size() > 1);
+                page.cardSignatures.put(snapshot.id, rowSignature);
+            } else {
+                binding.snapshot = SnapshotStore.copyForAction(snapshot);
+            }
+            if (binding.isCurrent) currentCardView = binding.root;
+            if (cardList.indexOfChild(binding.root) != position) {
+                detach(binding.root);
+                cardList.addView(binding.root, Math.min(position, cardList.getChildCount()),
+                        withBottomMargin(matchWrap(), dp(10)));
+            }
+            position++;
+        }
+        page.currentCard = currentCardView;
+        page.signature = renderedCardSignature;
         if (cardOpActive && focusedCardId != null) {
             moveLogBelowCard(focusedCardId);
-            // The card may have moved after a reorder; pin the viewport on it, not the old pixel.
             scrollToView(cardViewFor(focusedCardId));
         } else {
-            restoreScroll(scroll, savedScrollY);
+            restorePageScroll(page);
         }
     }
 
@@ -2664,13 +2926,7 @@ public final class MainActivity extends Activity {
             return;
         }
         busy = true;
-        // An edit/delete/update may change card metadata; never preview its old copy afterward.
-        if (localOnly) {
-            tabPreviews.remove(card.game);
-        } else {
-            tabPreviews.clear();
-        }
-        ++previewGeneration;
+        ++activePage.generation;
         ++refreshGeneration;
         final int operationGeneration = refreshGeneration;
         if (card != null) {
@@ -2702,10 +2958,12 @@ public final class MainActivity extends Activity {
                         displayedData = new SnapshotStore.RefreshData(displayedData.current, cards,
                                 new HashMap<>(displayedData.midById),
                                 new HashMap<>(displayedData.readableById), displayedData.recoveryError);
-                        tabPreviews.put(game, displayedData);
                         busy = false;
                         unfocusCard();
                         renderDisplayedCards(game);
+                        saveActivePage();
+                        schedulePageSave();
+                        startRefreshIfIdle();
                     } else {
                         finishOperation(false);
                     }
