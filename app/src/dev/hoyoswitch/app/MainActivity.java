@@ -99,7 +99,7 @@ public final class MainActivity extends Activity {
     private int sortMode = SORT_LAST_USED;
     private final List<String> fixedOrder = new ArrayList<>();
     private CardDrag cardDrag;
-    private boolean cardOrderRenderPending;
+    private final DeferredCardUpdates deferredCardPages = new DeferredCardUpdates();
     private final Runnable dragScrollStep = this::scrollDuringCardDrag;
     private boolean cardOpActive;
     private int focusedCardIndex = -1;
@@ -151,6 +151,7 @@ public final class MainActivity extends Activity {
         boolean verified;
         boolean manifestRead;
         boolean positionRestored;
+        boolean scrollRestoreQueued;
         boolean failed;
         volatile int generation;
         String anchor = "";
@@ -429,6 +430,7 @@ public final class MainActivity extends Activity {
         FloatingService.addSnapshotObserver(snapshotObserver);
         UiSettings.addObserver(settingsObserver);
         refreshAllPages();
+        main.post(this::flushDeferredCards);
     }
 
     @Override
@@ -979,13 +981,28 @@ public final class MainActivity extends Activity {
     }
 
     private void restorePageScroll(GamePage page) {
-        page.scroll.post(() -> {
-            if (isDestroyed()) return;
-            View anchor = page.cardViews.get(page.anchor);
-            page.scroll.scrollTo(0, anchor == null ? page.savedY
-                    : anchorScrollY(page.cards.getTop(), anchor.getTop(), page.offset));
-            page.positionRestored = true;
+        // View.post is not a layout barrier. Preserve the old anchor until new card bounds exist.
+        page.positionRestored = false;
+        if (page.scrollRestoreQueued) return;
+        page.scrollRestoreQueued = true;
+        android.view.ViewTreeObserver observer = page.scroll.getViewTreeObserver();
+        observer.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                android.view.ViewTreeObserver currentObserver = page.scroll.getViewTreeObserver();
+                if (observer.isAlive()) observer.removeOnPreDrawListener(this);
+                else if (currentObserver.isAlive()) currentObserver.removeOnPreDrawListener(this);
+                page.scrollRestoreQueued = false;
+                if (!isDestroyed()) {
+                    View anchor = page.cardViews.get(page.anchor);
+                    page.scroll.scrollTo(0, anchor == null ? page.savedY
+                            : anchorScrollY(page.cards.getTop(), anchor.getTop(), page.offset));
+                    page.positionRestored = true;
+                }
+                return true;
+            }
         });
+        page.scroll.invalidate();
     }
 
     static int anchorScrollY(int listTop, int cardTop, int offset) {
@@ -1079,7 +1096,7 @@ public final class MainActivity extends Activity {
                     main.post(() -> {
                         if (isDestroyed() || epoch != pageLoadEpoch) return;
                         GamePage page = pages.get(profile);
-                        page.manifestRead = true;
+                        page.manifestRead = manifestsComplete(cards);
                         if (page.data == null) showPagePreview(page, cards);
                         schedulePageSave();
                     });
@@ -1389,7 +1406,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean startCardDrag(View handle, View card) {
-        if (!pageResumed || busy || cardOpActive || cardDrag != null || cardOrderRenderPending
+        if (!pageResumed || busy || cardOpActive || cardDrag != null || deferredCardPages.hasPending()
                 || card.getParent() != cardList) {
             return false;
         }
@@ -1436,17 +1453,10 @@ public final class MainActivity extends Activity {
             case DragEvent.ACTION_DROP:
                 updateCardDrop(drag, event.getY());
                 boolean moved = applyCardDrop(drag);
-                clearCardDrag();
                 if (moved) {
-                    // Keep the old view order unavailable for another drag until it is redrawn.
-                    cardOrderRenderPending = true;
-                    main.post(() -> {
-                        cardOrderRenderPending = false;
-                        if (!isDestroyed() && !isFinishing()) {
-                            renderDisplayedCards(drag.game);
-                        }
-                    });
+                    deferredCardPages.defer(drag.game);
                 }
+                clearCardDrag();
                 return moved;
             case DragEvent.ACTION_DRAG_ENDED:
                 clearCardDrag();
@@ -1545,6 +1555,26 @@ public final class MainActivity extends Activity {
             cardDrag.source.setAlpha(1f);
             cardDrag = null;
         }
+        if (deferredCardPages.hasPending()) main.post(this::flushDeferredCards);
+    }
+
+    private void flushDeferredCards() {
+        if (isDestroyed() || isFinishing()) {
+            deferredCardPages.clear();
+            return;
+        }
+        if (!pageResumed || busy || cardDrag != null) return;
+        GamePage previous = activePage;
+        for (GameProfile profile : deferredCardPages.ready(false)) {
+            GamePage page = pages.get(profile);
+            bindPage(page);
+            if (page.data != null) renderDisplayedCards(profile);
+            else renderCardPreview(profile, page.preview);
+            saveActivePage();
+        }
+        bindPage(previous);
+        updatePageHeader();
+        schedulePageSave();
     }
 
     private void cancelCardDrag() {
@@ -1693,7 +1723,7 @@ public final class MainActivity extends Activity {
         } else {
             page.failed = false;
             page.verified = true;
-            page.manifestRead = true;
+            page.manifestRead = manifestsComplete(data.snapshots);
             page.preview = new ArrayList<>(data.snapshots);
             displayedData = data;
             if (!version.isEmpty()) versionLabels.put(page.profile, version);
@@ -1715,6 +1745,12 @@ public final class MainActivity extends Activity {
         }
         schedulePageSave();
         startRefreshIfIdle();
+        main.post(this::flushDeferredCards);
+    }
+
+    static boolean manifestsComplete(List<SnapshotStore.Snapshot> cards) {
+        for (SnapshotStore.Snapshot card : cards) if (!card.manifestError.isEmpty()) return false;
+        return true;
     }
 
     private void renderDisplayedCards(GameProfile selected) {
@@ -1959,11 +1995,13 @@ public final class MainActivity extends Activity {
             meta.setTextSize(12);
             root.addView(meta, withTopMargin(withBottomMargin(matchWrap(), dp(10)), dp(4)));
             primary.setOnClickListener(view -> {
-                if (activePage != owner || !owner.verified || busy) return;
+                if (activePage != owner || !owner.verified || busy || !snapshot.manifestError.isEmpty()) return;
                 SnapshotStore.Snapshot target = snapshot;
                 if (!readable) confirmUpdateUnreadable(target);
-                else if (isCurrent) runOp("更新快照 " + target.name, target,
-                        () -> AccountUpdater.updateTarget(store, target, MainActivity.this::appendLog));
+                else if (isCurrent) runOp("更新快照 " + target.name, target, () -> {
+                    AccountUpdater.updateTarget(store, target, MainActivity.this::appendLog);
+                    toast("已更新快照");
+                });
                 else confirmSwitch(target);
             });
             credentials.setOnClickListener(view -> showAccountCredentials(snapshot));
@@ -1989,18 +2027,20 @@ public final class MainActivity extends Activity {
             handle.setContentDescription("拖动排序：" + snapshot.name);
             String when = new SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
                     .format(new Date(snapshot.createdAt));
-            setTextIfChanged(meta, "更新于 " + when + (renderingPreview ? " · 正在检查状态"
+            setTextIfChanged(meta, !snapshot.manifestError.isEmpty() ? snapshot.manifestError
+                    : "更新于 " + when + (renderingPreview ? " · 正在检查状态"
                     : readable ? "" : " · 快照无法读取"));
             meta.setTextColor(getColor(renderingPreview || readable ? R.color.text_muted : R.color.danger));
-            setTextIfChanged(primary, renderingPreview ? "正在检查状态"
+            setTextIfChanged(primary, !snapshot.manifestError.isEmpty() ? "清单读取失败"
+                    : renderingPreview ? "正在检查状态"
                     : !readable || current ? "更新快照" : SWITCH_ACCOUNT_LABEL);
             boolean checked = owner.verified && !renderingPreview;
-            boolean enabled = checked && cardActionsAvailable && !busy
+            boolean enabled = checked && snapshot.manifestError.isEmpty() && cardActionsAvailable && !busy
                     && (!readable || current || snapshot.game.switchVerified);
             primary.setEnabled(enabled);
             primary.setAlpha(enabled ? 1f : 0.45f);
             root.setEnabled(checked && !busy);
-            credentials.setEnabled(checked && !busy);
+            credentials.setEnabled(checked && snapshot.manifestError.isEmpty() && !busy);
             more.setEnabled(checked && !busy);
             handle.setEnabled(checked && !busy);
             more.setContentDescription("更多操作：" + snapshot.name);
@@ -2021,9 +2061,10 @@ public final class MainActivity extends Activity {
     private void renderCards(List<SnapshotStore.Snapshot> snapshots, String currentId,
                              GameProfile selected, Map<String, Boolean> readableById) {
         if (cardDrag != null) {
-            cardOrderRenderPending = true;
+            deferredCardPages.defer(selected);
             return;
         }
+        deferredCardPages.rendered(selected);
         GamePage page = pages.get(selected);
         if (page != activePage) throw new IllegalStateException("Wrong page binding");
         List<Object> signature = cardDisplaySignature(snapshots, currentId, selected, readableById,
@@ -2103,7 +2144,7 @@ public final class MainActivity extends Activity {
         Collections.addAll(signature, selected.pkg, currentId, preview, available, working, ordering);
         for (SnapshotStore.Snapshot snapshot : snapshots) {
             Collections.addAll(signature, snapshot.id, snapshot.name, snapshot.createdAt,
-                    snapshot.lastUsedAt, snapshot.loginName, snapshot.passwordEnc,
+                    snapshot.lastUsedAt, snapshot.loginName, snapshot.passwordEnc, snapshot.manifestError,
                     readable.get(snapshot.id), snapshot.entries.size());
             for (SnapshotStore.Entry entry : snapshot.entries.values()) {
                 Collections.addAll(signature, entry.path, entry.present, entry.size, entry.sha256,
@@ -2589,6 +2630,15 @@ public final class MainActivity extends Activity {
         }
         Log.i("hoyoswitch", "card menu: " + snapshot.name);
         List<Action> actions = new ArrayList<>();
+        if (!snapshot.manifestError.isEmpty()) {
+            actions.add(new Action(android.R.drawable.ic_menu_info_details, "清单读取失败",
+                    "原文件保留，其他正常卡片不受影响", false,
+                    () -> showInfo("快照清单读取失败", "请先备份原目录并修复清单，或确认后删除此卡片。")));
+            actions.add(new Action(R.drawable.ic_delete, "删除快照", "连同历史版本一起删除", true,
+                    () -> deleteDialog(snapshot)));
+            showActionSheet(snapshot.name, actions);
+            return;
+        }
         actions.add(new Action(android.R.drawable.ic_menu_info_details, "快照详情", "查看时间、文件状态和账号密码备注",
                 false, () -> showSnapshotDetails(snapshot, readable)));
         actions.add(new Action(R.drawable.ic_history, "历史版本", "查看并回滚旧版本", false,
@@ -2964,6 +3014,7 @@ public final class MainActivity extends Activity {
                         saveActivePage();
                         schedulePageSave();
                         startRefreshIfIdle();
+                        main.post(this::flushDeferredCards);
                     } else {
                         finishOperation(false);
                     }

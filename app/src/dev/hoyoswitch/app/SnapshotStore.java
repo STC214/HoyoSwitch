@@ -66,6 +66,7 @@ final class SnapshotStore {
         long lastUsedAt;
         String loginName = "";
         String passwordEnc = "";
+        String manifestError = "";
         File dir;
         final Map<String, Entry> entries = new LinkedHashMap<>();
 
@@ -118,13 +119,13 @@ final class SnapshotStore {
     private final Context context;
     private final LocalPasswordCrypto passwordCrypto;
     private final DisplayReadabilityCache displayReadability = new DisplayReadabilityCache();
+    private volatile boolean layoutReady;
 
     SnapshotStore(Context context) {
         this.context = context;
         root = new File(context.getFilesDir(), "snapshots");
         passwordCrypto = new LocalPasswordCrypto(
                 new File(context.getFilesDir(), "password-notes.key").toPath());
-        migrateLegacyLayout();
     }
 
     /**
@@ -176,6 +177,14 @@ final class SnapshotStore {
     }
 
     private File dirFor(GameProfile game) {
+        if (!layoutReady) {
+            synchronized (LOCK) {
+                if (!layoutReady) {
+                    migrateLegacyLayout();
+                    layoutReady = true;
+                }
+            }
+        }
         return new File(root, game.pkg);
     }
 
@@ -541,13 +550,42 @@ final class SnapshotStore {
                     || !new File(child, MANIFEST).isFile()) {
                 continue;
             }
-            try {
-                cards.add(readManifest(game, child));
-            } catch (JSONException error) {
-                throw new IOException("快照清单损坏，保留页面缓存", error);
-            }
+            cards.add(readDisplayCard(game, child, this::readManifest));
         }
         return cards;
+    }
+
+    interface ManifestLoader {
+        Snapshot read(GameProfile game, File directory) throws IOException, JSONException;
+    }
+
+    static Snapshot readDisplayCard(GameProfile game, File directory, ManifestLoader loader) {
+        try {
+            return loader.read(game, directory);
+        } catch (IOException | JSONException error) {
+            // A damaged card is retained, but is never an actionable authentication snapshot.
+            return unreadableCard(game, directory);
+        }
+    }
+
+    private static Snapshot unreadableCard(GameProfile game, File directory) {
+        Snapshot card = new Snapshot();
+        card.game = game;
+        card.dir = directory;
+        card.id = directory.getName();
+        card.name = card.id;
+        card.createdAt = directory.lastModified();
+        card.manifestError = "快照清单读取失败";
+        return card;
+    }
+
+    private List<Snapshot> displayCardsLocked(GameProfile game) {
+        recoverSwaps(dirFor(game));
+        try {
+            return readCardPreview(game);
+        } catch (IOException error) {
+            throw new java.io.UncheckedIOException(error);
+        }
     }
 
     /** Worker only: identity, readability and manifest must come from the same snapshot version. */
@@ -589,17 +627,17 @@ final class SnapshotStore {
                 }
             }
             boolean needsIdentity = current != null && current.loggedIn && !current.mid.isEmpty();
-            List<Snapshot> snapshots = listLocked(game);
+            List<Snapshot> snapshots = allowRecovery ? listLocked(game) : displayCardsLocked(game);
             Map<String, String> midById = new LinkedHashMap<>();
             Map<String, Boolean> readableById = new LinkedHashMap<>();
             for (Snapshot snapshot : snapshots) {
-                if (needsIdentity) {
+                if (needsIdentity && snapshot.manifestError.isEmpty()) {
                     // Housekeeping already decrypted most of these; only read the rest again.
                     String known = dedupeMids.get(snapshot.id);
                     midById.put(snapshot.id, known != null ? known : accountMid(snapshot));
                 }
                 String signature = displaySignature(snapshot);
-                readableById.put(snapshot.id, displayReadability.read(
+                readableById.put(snapshot.id, snapshot.manifestError.isEmpty() && displayReadability.read(
                         snapshot.dir.getAbsolutePath(), signature, () -> decryptable(snapshot)));
             }
             return new RefreshData(current, snapshots, midById, readableById, recoveryError);
@@ -1484,6 +1522,7 @@ final class SnapshotStore {
         target.lastUsedAt = fresh.lastUsedAt;
         target.loginName = fresh.loginName;
         target.passwordEnc = fresh.passwordEnc;
+        target.manifestError = fresh.manifestError;
         target.entries.clear();
         target.entries.putAll(fresh.entries);
     }
