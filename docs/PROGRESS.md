@@ -6,6 +6,7 @@
 
 ## 发布与待发布状态
 
+- **v2.0.2：** [发布页](https://github.com/STC214/HoyoSwitch/releases/tag/v2.0.2)（versionCode 71）。操作行随各游戏页面滚动，保留常驻页面与卡片复用；新增操作行高度下的滚动锚点回归。连续两轮全量审查无新发现，每轮 68 项 Python、14 组 Java 通过；[详细记录](reviews/2026-11-29-v2.0.2-全量审查与发布.md)。
 - **v2.0.1：** [发布页](https://github.com/STC214/HoyoSwitch/releases/tag/v2.0.1)（versionCode 70）。修复成功提示遗漏、单张损坏清单阻断整栏、拖动取消后补绘丢失、主线程等待快照锁，以及滚动恢复早于布局。新增完整离线验证入口 `python -B app/verify.py`；全量审查及验证边界见 [本轮记录](reviews/2026-11-29-全量审查与修复.md)。
 - **v2.0.0：** [发布页](https://github.com/STC214/HoyoSwitch/releases/tag/v2.0.0)（versionCode 69）。三个常驻游戏页面，启动预载、稳定卡片视图与增量绑定、各页排序和滚动隔离、展示缓存原子保存；启动检查不隐式恢复游戏文件。流程及验证边界见 [实施记录](app/常驻分栏与启动恢复实施方案.md) 和 App 发布记录。
 - **v1.8.2：** [发布页](https://github.com/STC214/HoyoSwitch/releases/tag/v1.8.2)（versionCode 68）。全源码复审取消原排除项，修复快照清单文件白名单/重复项检查、自动合并的密码备注继承与落盘失败保护，并修复测试假阳性和临时 UI 文件清理。修复后同一份代码连续两轮检查无新发现，每轮 68 项 Python 测试与 11 组 Java 回归通过；真实游戏切换/恢复不在手机上主动执行，详见 App 发布记录。

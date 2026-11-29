@@ -135,6 +135,8 @@ public final class MainActivity extends Activity {
         final LinearLayout content = new LinearLayout(MainActivity.this);
         final LinearLayout cards = new LinearLayout(MainActivity.this);
         final ScrollView scroll = new LockableScrollView(MainActivity.this);
+        final Button capture = pill("拍摄快照", true);
+        final Button launch = pill("启动游戏", false);
         final List<String> order = new ArrayList<>();
         final Map<String, View> cardViews = new LinkedHashMap<>();
         final Map<String, CardBinding> bindings = new LinkedHashMap<>();
@@ -169,6 +171,26 @@ public final class MainActivity extends Activity {
                 if (!id.isEmpty()) order.add(id);
             }
             content.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout actions = new LinearLayout(MainActivity.this);
+            actions.setOrientation(LinearLayout.HORIZONTAL);
+            capture.setOnClickListener(view -> {
+                if (activePage == this) capture();
+            });
+            launch.setOnClickListener(view -> {
+                if (activePage == this) {
+                    runOp("启动 " + profile.label, () -> store.launchGame(profile));
+                }
+            });
+            Button tools = pill("⋯", false);
+            tools.setContentDescription("更多工具");
+            tools.setOnClickListener(view -> {
+                if (activePage == this) showTools();
+            });
+            actions.addView(capture, weightWrap(1.4f, dp(4)));
+            actions.addView(launch, weightWrap(1f, dp(4)));
+            actions.addView(tools, new LinearLayout.LayoutParams(dp(52),
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            content.addView(actions, matchWrap());
             cards.setOrientation(LinearLayout.VERTICAL);
             notice.setText("正在准备卡片页面…");
             notice.setTextSize(13);
@@ -453,11 +475,11 @@ public final class MainActivity extends Activity {
 
     /** Landscape keeps the controls and account cards in independently scrolling columns. */
     private LinearLayout buildTwoColumns(LinearLayout root, View header, View tabs,
-                                         View status, View actions, View accountsHeading) {
+                                         View status, View accountsHeading) {
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
         left.addView(header, withBottomMargin(matchWrap(), dp(12)));
-        addQuickControls(left, tabs, status, actions);
+        addQuickControls(left, tabs, status);
 
         ScrollView leftScroll = new ScrollView(this);
         leftScroll.addView(left);
@@ -592,23 +614,6 @@ public final class MainActivity extends Activity {
         }
         renderTabs();
 
-        LinearLayout primaryRow = new LinearLayout(this);
-        primaryRow.setOrientation(LinearLayout.HORIZONTAL);
-        captureButton = pill("拍摄快照", true);
-        captureButton.setOnClickListener(view -> capture());
-        launchButton = pill("启动游戏", false);
-        launchButton.setOnClickListener(view -> {
-            GameProfile selected = game;
-            runOp("启动 " + selected.label, () -> store.launchGame(selected));
-        });
-        Button toolsButton = pill("⋯", false);
-        toolsButton.setContentDescription("更多工具");
-        toolsButton.setOnClickListener(view -> showTools());
-        primaryRow.addView(captureButton, weightWrap(1.4f, dp(4)));
-        primaryRow.addView(launchButton, weightWrap(1f, dp(4)));
-        primaryRow.addView(toolsButton, new LinearLayout.LayoutParams(dp(52),
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
         TextView accountsHeading = section("账号快照");
         pageHost = new FrameLayout(this);
         for (GameProfile profile : GameProfile.ALL) {
@@ -634,18 +639,17 @@ public final class MainActivity extends Activity {
         boolean wide = getResources().getConfiguration().orientation
                 == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
         if (wide) {
-            return buildTwoColumns(root, headerRow, tabs, statusPanel, primaryRow, accountsHeading);
+            return buildTwoColumns(root, headerRow, tabs, statusPanel, accountsHeading);
         }
         root.addView(headerRow, withBottomMargin(matchWrap(), dp(12)));
-        addQuickControls(root, tabs, statusPanel, primaryRow);
+        addQuickControls(root, tabs, statusPanel);
         addAccounts(root, accountsHeading, 120);
         return root;
     }
 
-    private void addQuickControls(LinearLayout parent, View tabs, View status, View actions) {
+    private void addQuickControls(LinearLayout parent, View tabs, View status) {
         parent.addView(tabs, withBottomMargin(matchWrap(), dp(8)));
         parent.addView(status, withBottomMargin(matchWrap(), dp(8)));
-        parent.addView(actions, matchWrap());
     }
 
     private void addAccounts(LinearLayout parent, View heading, int logHeight) {
@@ -933,6 +937,8 @@ public final class MainActivity extends Activity {
         activePage = page;
         game = page.profile;
         cardList = page.cards;
+        captureButton = page.capture;
+        launchButton = page.launch;
         logHome = page.content;
         boolean wide = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
         columnScroll = wide ? page.scroll : null;

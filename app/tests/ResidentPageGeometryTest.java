@@ -6,6 +6,10 @@ public final class ResidentPageGeometryTest {
         check(40, 200, 10, 230);
         check(80, 200, -10, 290);
         check(40, 0, 100, 0);
+        // The action row is now inside the page, above the heading and cards.
+        check(104, 200, -10, 314);
+        check(104, 0, 104, 0);
+        check(168, 200, 10, 358);
         System.out.println("Resident page scroll anchor: PASS");
     }
 
